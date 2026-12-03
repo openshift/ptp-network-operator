@@ -644,55 +644,5 @@ The CI topology created by `configServers.sh` is shown below (nodes, NICs with t
 The overall configuration for of the ptp CI test cluster is described above: a kind cluster with 3 workers ("servers") whose netdevsim ports are directly connected. The L2 discovery and graph solver resolve the OC, BC, DualNICBC, DualNICBCHA, DualFollower, TGM, TGMOC, and TGMBC scenarios from this cabling — the scenario sections above show, for each mode, where the clocks and clock ports land (scenario-*.svg). TGM/TGMOC/TGMBC use netdevsim `wpc=1` plus `gnss-sim` for GNSS/DPLL (see [netdevsim PTP simulation](../docs/netdevsim-ptp-simulation.md)). TBC still requires Westport Channel hardware (and GNSS for the local-GM path) and is not deployed in the netdevsim simulator; see the TBC section and the lab pages in `ptpcimno-topology-direct.drawio`. The multi-page draw.io source for the README diagrams is [doc/ptp-test-diagrams.drawio](doc/ptp-test-diagrams.drawio) (one page per SVG; export a page to SVG with the same name under `doc/`).
 
 ## Scripts documentation
-- `configpair.sh`: creates a 2 netdevsim interfaces and connected via a virtual link
-```
-  ./configpair.sh < port1 netdevsim ID (unique)> <port 2 netdevsim ID (unique)> <name of the interface on side 1 (ptp1)> <name of the interface on side 2 (ptp1)>
-# <port1 ptp clock ID A (/dev/ptpA)> < port2 ptp clock ID B (/dev/ptpB)> <port1 container name > <port2 container name> <port1 pci ID> <port2 pci ID>
-```
-- `configServers.sh`: creates the netdevsim NICs and direct server-to-server links of the CI topology
-- `deploy-prometheus.sh`: Deploys prometheus
-- `kind-config.yaml`: reference kind cluster configuration
-- `reset-devices.sh`: loads the netdevsim kernel driver
-- `run-on-vm.sh`: top level script called by the github action to run CI tests.  Can also be used on local VM with netdevsim to run tests locally.
-- `run-tests.sh`: Configurable PTP conformance test runner. Supports serial, parallel, or both execution kinds, selectable test modes, and optional linuxptp-daemon image for pmc pod tests. For `tgm`/`tgmoc`/`tgmbc`, gnss-sim is deployed when a Kind netdevsim cluster is detected (`GNSS_SIM_DEPLOY=auto`, default). Use `GNSS_SIM_DEPLOY=on` to force deploy, or `off` to use baremetal GNSS.
-```
-./run-tests.sh --kind <serial|parallel|both> --mode <modes> [--loglevel <level>] [--linuxptp-daemon-image <url>]
-```
-- `create-vrt-clocks.sh`: per-node stand-in mock PHCs for virtual CLOCK_REALTIME (DKMS CI)
-- `ptp-vrt/`: phc2sys LD_PRELOAD shim + wrapper (baked into linuxptp-daemon image)
-- `fix-certs.sh`: Fix certificates for the linuxptp-daemon in Kind
-- `install-tools.sh`: install tools such as ginkgo, go, ...
-- `prepare-kind.sh`: basic configuration to make the kind clusted look like a openshift cluster
-- `retry.sh`: retry command
-```
-./retry.sh <timeout> <interval> <command>
-```
-- `create-local-registry.sh`: creare local docker registry
-- `k8s-start.sh`: starts the kind cluster
 
-## ptp-tools
-The ptp-tools list a set set a make targets to build all images required to run the ptp-operator
-
-To build all images (ptp-operator, linuxptp-daemon, kube-rbac-proxy, cloud-event-proxy) in a single personal repository. First create a repository in quay.io or another registry the same repository will be used to store all various debug images. The tag part of the image url indicates the image type.
-
-
-The command uses a single quay.io repository ans stores the different images as tags:
-- `cep` tag: cloud-event-proxy
-- `ptpop` tag: ptp-operator
-- `lptpd` tag: linuxptp-daemon
-- `krp` tag: kube-rbac-proxy
-
-
-```
-IMG_PREFIX=quay.io/<user>/<repo> make podman-buildall
-```
-
-To push all images:
-```
-IMG_PREFIX=quay.io/<user>/<repo> make podman-pushall
-```
-
-To deploy all containers including cloud-event-proxy sidecar:
-```
-IMG_PREFIX=quay.io/<user>/<repo> make deployall
-```
+Kind/netdevsim helpers are maintained upstream only and are not shipped downstream.

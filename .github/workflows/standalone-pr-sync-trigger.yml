@@ -1,0 +1,59 @@
+name: Standalone PR Sync Trigger
+
+# Unprivileged trigger for the standalone PR bridge.
+#
+# GitHub restricts pull_request_target on public repositories by default. This
+# workflow runs on the normal pull_request event with a read-only token and no
+# secrets, records the PR number, and hands it to the privileged workflow_run
+# bridge through an artifact. The privileged workflow validates the number
+# against the API before doing anything.
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review, edited]
+    branches:
+      - 'main'
+      - 'release-4.12'
+      - 'release-4.13'
+      - 'release-4.14'
+      - 'release-4.15'
+      - 'release-4.16'
+      - 'release-4.17'
+      - 'release-4.18'
+      - 'release-4.19'
+      - 'release-4.20'
+      - 'release-4.21'
+      - 'release-4.22'
+      - 'release-4.23'
+      - 'release-5.0'
+      - 'release-5.1'
+      - 'release-5.2'
+
+permissions:
+  contents: read
+
+jobs:
+  record:
+    name: Record PR context
+    runs-on: ubuntu-latest
+    steps:
+      - name: Record PR context
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          ACTION: ${{ github.event.action }}
+        run: |
+          set -euo pipefail
+          mkdir -p artifact
+          jq -n \
+            --argjson number "$PR_NUMBER" \
+            --arg head_sha "$HEAD_SHA" \
+            --arg action "$ACTION" \
+            '{number: $number, head_sha: $head_sha, action: $action}' \
+            > artifact/pr.json
+
+      - name: Upload PR context
+        uses: actions/upload-artifact@v4
+        with:
+          name: standalone-pr-context
+          path: artifact/pr.json
+          retention-days: 1

@@ -1,0 +1,101 @@
+name: Upstream PR to downstream main PR
+
+# Downstream poller for the upstream monorepo.
+#
+# Every few minutes this workflow lists open PRs against
+# k8snetworkplumbingwg/ptp-operator:monorepo and, for each one, applies its
+# commits onto downstream main as one GitHub-signed snapshot commit on the bot
+# fork, then opens or refreshes a PR from that fork.
+#
+# Running the bridge downstream means the upstream repo needs no workflow and
+# no App secrets. PR commits are fetched as data and applied as patches; they
+# are never checked out or executed.
+on:
+  schedule:
+    # GitHub Actions schedules have a 5-minute floor and may be delayed.
+    - cron: '*/5 * * * *'
+  workflow_dispatch:
+    inputs:
+      upstream_pr:
+        description: 'Poll only this upstream PR number (empty: all open PRs)'
+        required: false
+        default: ''
+      max_prs:
+        description: 'Maximum open upstream PRs to process per run'
+        required: false
+        default: '20'
+      dry_run:
+        description: 'Format patches and print PR plans without pushing'
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: read
+  pull-requests: read
+
+# Never let a schedule run overlap a manual dispatch: both update the same
+# fork branches and downstream PRs.
+concurrency:
+  group: upstream-pr-poller
+  cancel-in-progress: false
+
+jobs:
+  poll:
+    name: Poll upstream PRs
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Authenticate push-forks App
+        id: push-forks
+        uses: actions/create-github-app-token@v1
+        with:
+          app-id: ${{ secrets.PUSH_FORKS_APP_ID }}
+          private-key: ${{ secrets.PUSH_FORKS_APP_PRIVATE_KEY }}
+          owner: ${{ vars.SYNC_BOT_FORK_OWNER || 'ptp-monorepo-sync-bot' }}
+
+      - name: Authenticate push-prs App
+        id: push-prs
+        uses: actions/create-github-app-token@v1
+        with:
+          app-id: ${{ secrets.PUSH_PRS_APP_ID }}
+          private-key: ${{ secrets.PUSH_PRS_APP_PRIVATE_KEY }}
+          owner: ${{ vars.PR_TARGET_OWNER || 'openshift' }}
+
+      - name: Checkout downstream main
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Poll upstream PRs
+        env:
+          # GITHUB_TOKEN is used for reads only. PR writes use the push-prs App
+          # so downstream pull_request workflows still trigger.
+          READ_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ steps.push-prs.outputs.token }}
+          PUSH_PRS_TOKEN: ${{ steps.push-prs.outputs.token }}
+          PUSH_FORKS_TOKEN: ${{ steps.push-forks.outputs.token }}
+          UPSTREAM_MONOREPO_REPO: ${{ vars.UPSTREAM_MONOREPO_REPO || 'k8snetworkplumbingwg/ptp-operator' }}
+          DOWNSTREAM_MONOREPO_REPO: ${{ vars.DOWNSTREAM_MONOREPO_REPO || 'openshift/ptp-network-operator' }}
+          SYNC_BOT_FORK_OWNER: ${{ vars.SYNC_BOT_FORK_OWNER || 'ptp-monorepo-sync-bot' }}
+          INPUT_PR: ${{ github.event.inputs.upstream_pr }}
+          INPUT_MAX_PRS: ${{ github.event.inputs.max_prs }}
+          INPUT_DRY_RUN: ${{ github.event.inputs.dry_run }}
+        run: |
+          set -euo pipefail
+          args=(
+            --upstream-repo "$UPSTREAM_MONOREPO_REPO"
+            --downstream-repo "$DOWNSTREAM_MONOREPO_REPO"
+            --fork-owner "$SYNC_BOT_FORK_OWNER"
+            --max-prs "${INPUT_MAX_PRS:-20}"
+          )
+          if [ -n "${INPUT_PR:-}" ]; then
+            args+=(--pr "$INPUT_PR")
+          fi
+          if [ "${INPUT_DRY_RUN:-false}" = "true" ]; then
+            args+=(--dry-run)
+          fi
+          ./scripts/poll-upstream-prs.sh "${args[@]}"

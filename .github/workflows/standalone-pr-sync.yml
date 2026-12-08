@@ -1,0 +1,291 @@
+name: Standalone Repositories Outbound PR Bridge
+
+# Open standalone PRs while the monorepo PR is still open so jira-lifecycle-plugin
+# (on the monorepo AND on openshift/* / cep) links every PR to the same OCPBUGS.
+# The bug moves to MODIFIED only after ALL linked PRs merge — not when the monorepo
+# PR alone merges. Do NOT trigger on push-after-merge.
+#
+# This privileged workflow runs after the unprivileged "Standalone PR Sync
+# Trigger" workflow completes (workflow_run). It fetches the PR through the API,
+# checks out the trusted base SHA, fetches the PR head as data, and never
+# executes PR code. App secrets are minted only after the PR validates.
+on:
+  workflow_run:
+    workflows: ["Standalone PR Sync Trigger"]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      branch:
+        description: 'Target release branch (e.g. main, release-4.22)'
+        required: true
+        default: 'main'
+      commit_sha:
+        description: 'Commit SHA to mirror (defaults to HEAD) — single-commit fallback'
+        required: false
+        default: ''
+      monorepo_pr:
+        description: 'Monorepo PR number for stable topic branches / provenance (optional)'
+        required: false
+        default: ''
+      pr_title:
+        description: 'PR title for the standalone PRs (optional; defaults to the commit subject)'
+        required: false
+        default: ''
+      components:
+        description: 'Comma-separated components to bridge (ptpop,lptpd,cep) or leave empty for auto-detect'
+        required: false
+        default: ''
+      dry_run:
+        description: 'Run in dry-run mode without creating PRs'
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  actions: read        # download the trigger workflow artifact
+  contents: read
+  pull-requests: read  # resolve and validate the PR with GITHUB_TOKEN
+
+concurrency:
+  group: standalone-pr-sync-${{ github.event.workflow_run.head_branch || github.event.inputs.branch || github.run_id }}
+  cancel-in-progress: false
+
+jobs:
+  sync-to-standalone:
+    name: Bridge Monorepo PR to Standalone Repos
+    # Skip drafts until ready_for_review; ignore failed trigger runs.
+    if: >
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.event == 'pull_request')
+    runs-on: ubuntu-latest
+    env:
+      ALLOWED_BASE_BRANCHES: >-
+        main release-4.12 release-4.13 release-4.14 release-4.15 release-4.16
+        release-4.17 release-4.18 release-4.19 release-4.20 release-4.21
+        release-4.22 release-4.23 release-5.0 release-5.1 release-5.2
+
+    steps:
+      - name: Download PR context
+        if: github.event_name == 'workflow_run'
+        uses: actions/download-artifact@v4
+        with:
+          name: standalone-pr-context
+          path: pr-context
+          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ github.token }}
+
+      - name: Resolve and validate PR
+        id: pr
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          RUN_HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          INPUT_BRANCH: ${{ github.event.inputs.branch }}
+          INPUT_COMMIT_SHA: ${{ github.event.inputs.commit_sha }}
+          INPUT_MONOREPO_PR: ${{ github.event.inputs.monorepo_pr }}
+          INPUT_PR_TITLE: ${{ github.event.inputs.pr_title }}
+          INPUT_COMPONENTS: ${{ github.event.inputs.components }}
+          INPUT_DRY_RUN: ${{ github.event.inputs.dry_run }}
+          FORK_OWNER_INPUT: ${{ vars.SYNC_BOT_FORK_OWNER || secrets.SYNC_BOT_FORK_OWNER || 'ptp-monorepo-sync-bot' }}
+        run: |
+          set -euo pipefail
+          echo "should_run=false" >> "$GITHUB_OUTPUT"
+
+          if [ "$EVENT_NAME" = "workflow_run" ]; then
+            context_file="pr-context/pr.json"
+            if [ ! -f "$context_file" ]; then
+              echo "No PR context artifact; nothing to do." >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+
+            number="$(jq -r '.number // empty' "$context_file")"
+            case "$number" in
+              ''|*[!0-9]*)
+                echo "Invalid PR number in trigger artifact." >> "$GITHUB_STEP_SUMMARY"
+                exit 0
+                ;;
+            esac
+
+            pr_json="$(mktemp)"
+            if ! gh api "repos/${GITHUB_REPOSITORY}/pulls/${number}" > "$pr_json"; then
+              echo "Could not read PR #${number} through the API." >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+
+            state="$(jq -r '.state // ""' "$pr_json")"
+            draft="$(jq -r '.draft // false' "$pr_json")"
+            base_ref="$(jq -r '.base.ref // ""' "$pr_json")"
+            base_sha="$(jq -r '.base.sha // ""' "$pr_json")"
+            head_sha="$(jq -r '.head.sha // ""' "$pr_json")"
+            head_branch="$(jq -r '.head.ref // ""' "$pr_json")"
+            head_repo="$(jq -r '.head.repo.full_name // ""' "$pr_json")"
+            title="$(jq -r '.title // ""' "$pr_json")"
+
+            skip=""
+            case " $ALLOWED_BASE_BRANCHES " in
+              *" $base_ref "*) ;;
+              *) skip="base branch ${base_ref} is not bridged" ;;
+            esac
+            [ -z "$skip" ] && [ "$state" != "open" ] && skip="PR is ${state}"
+            [ -z "$skip" ] && [ "$draft" = "true" ] && skip="PR is a draft"
+            [ -z "$skip" ] && [ -z "$base_sha" ] && skip="PR base SHA is missing"
+            [ -z "$skip" ] && [ -z "$head_sha" ] && skip="PR head SHA is missing"
+            [ -z "$skip" ] && [ "$head_repo" != "${FORK_OWNER_INPUT}/${GITHUB_REPOSITORY#*/}" ] && \
+              skip="head repo ${head_repo} is not the sync bot fork"
+            if [ -n "$skip" ]; then
+              echo "Skipping PR #${number}: ${skip}." >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+
+            # The artifact is untrusted data; every decision uses API values.
+            # A newer head from the API is fine (a later event will catch up).
+            if [ -n "${RUN_HEAD_SHA:-}" ] && [ "$RUN_HEAD_SHA" != "$head_sha" ]; then
+              echo "Trigger head ${RUN_HEAD_SHA} differs from current head ${head_sha}; using current head." >> "$GITHUB_STEP_SUMMARY"
+            fi
+
+            {
+              echo "should_run=true"
+              echo "number=${number}"
+              echo "base_ref=${base_ref}"
+              echo "base_sha=${base_sha}"
+              echo "head_sha=${head_sha}"
+              echo "head_branch=${head_branch}"
+              echo "title=${title}"
+              echo "range=${base_sha}..${head_sha}"
+              echo "checkout_ref=${base_sha}"
+              echo "fork_owner=${FORK_OWNER_INPUT}"
+              echo "components="
+              echo "dry_run=false"
+            } >> "$GITHUB_OUTPUT"
+          else
+            {
+              echo "should_run=true"
+              echo "number=${INPUT_MONOREPO_PR}"
+              echo "base_ref=${INPUT_BRANCH}"
+              echo "base_sha="
+              echo "head_sha=${INPUT_COMMIT_SHA:-$GITHUB_SHA}"
+              echo "head_branch=${INPUT_BRANCH}"
+              echo "title=${INPUT_PR_TITLE}"
+              echo "range="
+              echo "checkout_ref=${INPUT_BRANCH}"
+              echo "fork_owner=${FORK_OWNER_INPUT}"
+              echo "components=${INPUT_COMPONENTS}"
+              echo "dry_run=${INPUT_DRY_RUN}"
+            } >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Authenticate push-forks App
+        if: steps.pr.outputs.should_run == 'true'
+        id: push-forks
+        uses: actions/create-github-app-token@v1
+        with:
+          app-id: ${{ secrets.PUSH_FORKS_APP_ID }}
+          private-key: ${{ secrets.PUSH_FORKS_APP_PRIVATE_KEY }}
+          owner: ${{ steps.pr.outputs.fork_owner }}
+
+      - name: Authenticate push-prs App for OpenShift
+        if: steps.pr.outputs.should_run == 'true'
+        id: push-prs-openshift
+        uses: actions/create-github-app-token@v1
+        with:
+          app-id: ${{ secrets.PUSH_PRS_APP_ID }}
+          private-key: ${{ secrets.PUSH_PRS_APP_PRIVATE_KEY }}
+          owner: openshift
+
+      - name: Authenticate push-prs App for redhat-cne
+        if: steps.pr.outputs.should_run == 'true'
+        id: push-prs-cep
+        uses: actions/create-github-app-token@v1
+        with:
+          app-id: ${{ secrets.PUSH_PRS_APP_ID }}
+          private-key: ${{ secrets.PUSH_PRS_APP_PRIVATE_KEY }}
+          owner: redhat-cne
+
+      - name: Checkout trusted monorepo base
+        if: steps.pr.outputs.should_run == 'true'
+        uses: actions/checkout@v4
+        with:
+          # Full history so base..head ranges from monorepo PRs apply cleanly.
+          fetch-depth: 0
+          # Never check out the PR head: this workflow runs with App secrets.
+          ref: ${{ steps.pr.outputs.checkout_ref }}
+          persist-credentials: false
+
+      - name: Fetch PR head as data
+        if: github.event_name == 'workflow_run' && steps.pr.outputs.should_run == 'true'
+        env:
+          PR_NUMBER: ${{ steps.pr.outputs.number }}
+          HEAD_SHA: ${{ steps.pr.outputs.head_sha }}
+        run: |
+          set -euo pipefail
+          git fetch --no-tags origin \
+            "+refs/pull/${PR_NUMBER}/head:refs/remotes/origin/pr-${PR_NUMBER}"
+          git cat-file -e "${HEAD_SHA}^{commit}"
+
+      - name: Fetch requested commit
+        if: github.event_name == 'workflow_dispatch' && github.event.inputs.commit_sha != '' && steps.pr.outputs.should_run == 'true'
+        env:
+          COMMIT_SHA: ${{ steps.pr.outputs.head_sha }}
+        run: |
+          set -euo pipefail
+          git fetch --no-tags origin "$COMMIT_SHA"
+          git cat-file -e "${COMMIT_SHA}^{commit}"
+
+      - name: Configure git identity
+        if: steps.pr.outputs.should_run == 'true'
+        env:
+          FORK_OWNER: ${{ steps.pr.outputs.fork_owner }}
+        run: |
+          set -euo pipefail
+          git config --global user.name "${FORK_OWNER}[bot]"
+          git config --global user.email "${FORK_OWNER}[bot]@users.noreply.github.com"
+
+      - name: Execute Standalone PR Bridge
+        if: steps.pr.outputs.should_run == 'true'
+        id: run-bridge
+        env:
+          GH_TOKEN: ${{ steps.push-prs-openshift.outputs.token }}
+          PR_TOKEN_OPENSHIFT: ${{ steps.push-prs-openshift.outputs.token }}
+          PR_TOKEN_CEP: ${{ steps.push-prs-cep.outputs.token }}
+          PUSH_FORKS_TOKEN: ${{ steps.push-forks.outputs.token }}
+          TARGET_BRANCH: ${{ steps.pr.outputs.base_ref }}
+          COMMIT_SHA: ${{ steps.pr.outputs.head_sha }}
+          RANGE: ${{ steps.pr.outputs.range }}
+          FORK_OWNER: ${{ steps.pr.outputs.fork_owner }}
+          MONOREPO_PR: ${{ steps.pr.outputs.number }}
+          COMPONENTS: ${{ steps.pr.outputs.components }}
+          DRY_RUN: ${{ steps.pr.outputs.dry_run }}
+          MONOREPO_REPO: ${{ github.repository }}
+          PR_TITLE_VALUE: ${{ steps.pr.outputs.title }}
+        run: |
+          set -euo pipefail
+          ARGS=(
+            "--branch" "$TARGET_BRANCH"
+            "--fork-owner" "$FORK_OWNER"
+            "--monorepo-repo" "$MONOREPO_REPO"
+          )
+
+          if [ -n "$RANGE" ]; then
+            ARGS+=("--range" "$RANGE")
+          else
+            ARGS+=("--commit" "$COMMIT_SHA")
+          fi
+
+          if [ -n "$MONOREPO_PR" ]; then
+            ARGS+=("--monorepo-pr" "$MONOREPO_PR")
+          fi
+
+          if [ -n "$PR_TITLE_VALUE" ]; then
+            ARGS+=("--pr-title" "$PR_TITLE_VALUE")
+          fi
+
+          if [ -n "$COMPONENTS" ]; then
+            ARGS+=("--components" "$COMPONENTS")
+          fi
+
+          if [ "$DRY_RUN" = "true" ]; then
+            ARGS+=("--dry-run")
+          fi
+
+          ./scripts/create-standalone-backport-pr.sh "${ARGS[@]}"
